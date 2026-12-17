@@ -81,7 +81,8 @@ public class LauncherIcons extends BaseIconFactory implements AutoCloseable {
     @Override
     protected Drawable getMonochromeDrawable(AdaptiveIconDrawable base) {
         Drawable mono = super.getMonochromeDrawable(base);
-        if (mono != null || !Flags.forceMonochromeAppIcons()) {
+        // Nothing Lucent: always generate a mono glyph for apps without one
+        if (mono != null) {
             return mono;
         }
         if (mMonochromeIconFactory == null) {

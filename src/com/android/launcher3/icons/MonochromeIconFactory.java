@@ -59,7 +59,7 @@ public class MonochromeIconFactory extends Drawable {
     private final Paint mDrawPaint;
     private final Rect mSrcRect;
 
-    MonochromeIconFactory(int iconBitmapSize) {
+    public MonochromeIconFactory(int iconBitmapSize) {
         float extraFactor = AdaptiveIconDrawable.getExtraInsetFraction();
         float viewPortScale = 1 / (1 + 2 * extraFactor);
         mBitmapSize = Math.round(iconBitmapSize * 2 * viewPortScale);
@@ -108,46 +108,151 @@ public class MonochromeIconFactory extends Drawable {
         return new ClippedMonoDrawable(this);
     }
 
+    /**
+     * Nothing Lucent: generate the glyph and return this drawable directly, sized to the full
+     * adaptive-icon canvas so it can be used as an adaptive foreground layer.
+     */
+    @WorkerThread
+    public Drawable generateForeground(AdaptiveIconDrawable icon) {
+        mFlatCanvas.drawColor(Color.BLACK);
+        drawDrawable(icon.getBackground());
+        drawDrawable(icon.getForeground());
+        generateMono();
+        return this;
+    }
+
+    /**
+     * Nothing Lucent: extract the app's mark instead of a grayscale copy.
+     * 1. background colour = median of a ring just inside the visible icon edge; pixels that
+     *    differ enough from it form the "plate" mask.
+     * 2. if that mask is a solid blob (a coloured plate with a logo on it), look inside it: the
+     *    logo is whatever differs from the plate colour. Big logos are kept as the glyph, tiny
+     *    details (eyes, dots) are knocked out of the plate instead.
+     * 3. the glyph is cropped and re-centred into a fixed box so it matches Lawnicons in size.
+     */
     @WorkerThread
     private void generateMono() {
-        mAlphaCanvas.drawBitmap(mFlatBitmap, 0, 0, mCopyPaint);
+        final int n = mBitmapSize;
+        final int[] argb = new int[n * n];
+        mFlatBitmap.getPixels(argb, 0, n, 0, 0, n, n);
 
-        // Scale the end points:
+        final float vps = 1 / (1 + 2 * AdaptiveIconDrawable.getExtraInsetFraction());
+        final float c = (n - 1) / 2f;
+        final float visHalf = n * vps / 2f;
+        final int ring = Math.round(c - visHalf * 0.80f);
+
+        int[] hr = new int[256], hg = new int[256], hb = new int[256];
+        int cnt = 0;
+        for (int i = ring; i < n - ring; i++) {
+            int[] idx = {ring * n + i, (n - 1 - ring) * n + i, i * n + ring, i * n + (n - 1 - ring)};
+            for (int k : idx) {
+                int px = argb[k];
+                hr[(px >> 16) & 0xFF]++; hg[(px >> 8) & 0xFF]++; hb[px & 0xFF]++; cnt++;
+            }
+        }
+        final int[] bgc = {median(hr, cnt), median(hg, cnt), median(hb, cnt)};
+
+        final float cut = visHalf * 0.86f;
+        final int[] m = new int[n * n];
+        for (int y = 0; y < n; y++) {
+            for (int x = 0; x < n; x++) {
+                float dx = (x - c) / cut, dy = (y - c) / cut;
+                if (dx * dx + dy * dy > 1f) continue;
+                int i = y * n + x;
+                m[i] = ramp(dist(argb[i], bgc), 40f, 4f);
+            }
+        }
+
+        int[] bb = bbox(m, n);
+        if (bb != null) {
+            int solid = 0;
+            int[] pr = new int[256], pg = new int[256], pb = new int[256];
+            for (int y = bb[1]; y <= bb[3]; y++) {
+                for (int x = bb[0]; x <= bb[2]; x++) {
+                    int i = y * n + x;
+                    if (m[i] > 250) {
+                        solid++;
+                        int px = argb[i];
+                        pr[(px >> 16) & 0xFF]++; pg[(px >> 8) & 0xFF]++; pb[px & 0xFF]++;
+                    }
+                }
+            }
+            float area = (bb[2] - bb[0] + 1f) * (bb[3] - bb[1] + 1f);
+            if (solid > 0.60f * area) {
+                int[] pc = {median(pr, solid), median(pg, solid), median(pb, solid)};
+                int[] mark = new int[n * n];
+                int markArea = 0;
+                for (int i = 0; i < m.length; i++) {
+                    if (m[i] <= 250) continue;
+                    mark[i] = ramp(dist(argb[i], pc), 60f, 4f);
+                    if (mark[i] > 128) markArea++;
+                }
+                float frac = markArea / (float) solid;
+                if (frac >= 0.12f) {
+                    System.arraycopy(mark, 0, m, 0, m.length);        // logo on a plate
+                } else if (frac >= 0.01f) {
+                    for (int i = 0; i < m.length; i++) {               // small cut-outs
+                        m[i] = m[i] * (255 - mark[i]) / 255;
+                    }
+                }
+                bb = bbox(m, n);
+            }
+        }
+
+        for (int i = 0; i < m.length; i++) mPixels[i] = (byte) m[i];
         ByteBuffer buffer = ByteBuffer.wrap(mPixels);
         buffer.rewind();
-        mAlphaBitmap.copyPixelsToBuffer(buffer);
+        mAlphaBitmap.copyPixelsFromBuffer(buffer);
+        if (bb == null) return;
 
-        int min = 0xFF;
-        int max = 0;
-        for (byte b : mPixels) {
-            min = Math.min(min, b & 0xFF);
-            max = Math.max(max, b & 0xFF);
-        }
+        Bitmap src = mAlphaBitmap.copy(Config.ALPHA_8, false);
+        float gw = bb[2] - bb[0] + 1, gh = bb[3] - bb[1] + 1;
+        float box = 2 * visHalf * GLYPH_BOX;
+        float aspect = Math.max(1f, gw / gh);
+        float f = Math.min(box * Math.min(1.35f, (float) Math.sqrt(aspect)) / gw, box / gh);
+        float w = gw * f, h = gh * f;
+        mAlphaBitmap.eraseColor(0);
+        android.graphics.RectF dst =
+                new android.graphics.RectF(c - w / 2, c - h / 2, c + w / 2, c + h / 2);
+        mAlphaCanvas.drawBitmap(src, new Rect(bb[0], bb[1], bb[2] + 1, bb[3] + 1), dst,
+                new Paint(FILTER_BITMAP_FLAG));
+        src.recycle();
+    }
 
-        if (min < max) {
-            // rescale pixels to increase contrast
-            float range = max - min;
+    private static float dist(int px, int[] c) {
+        float r = ((px >> 16) & 0xFF) - c[0], g = ((px >> 8) & 0xFF) - c[1], b = (px & 0xFF) - c[2];
+        return (float) Math.sqrt(r * r + g * g + b * b);
+    }
 
-            // In order to check if the colors should be flipped, we just take the average color
-            // of top and bottom edge which should correspond to be background color. If the edge
-            // colors have more opacity, we flip the colors;
-            int sum = 0;
-            for (int i = 0; i < mEdgePixelLength; i++) {
-                sum += (mPixels[i] & 0xFF);
-                sum += (mPixels[mPixels.length - 1 - i] & 0xFF);
+    private static int ramp(float d, float threshold, float gain) {
+        return Math.max(0, Math.min(255, Math.round((d - threshold) * gain)));
+    }
+
+    /** {x0, y0, x1, y1} of pixels above 24, or null when empty. */
+    private static int[] bbox(int[] m, int n) {
+        int x0 = n, y0 = n, x1 = -1, y1 = -1;
+        for (int y = 0; y < n; y++) {
+            for (int x = 0; x < n; x++) {
+                if (m[y * n + x] > 24) {
+                    if (x < x0) x0 = x;
+                    if (x > x1) x1 = x;
+                    if (y < y0) y0 = y;
+                    if (y > y1) y1 = y;
+                }
             }
-            float edgeAverage = sum / (mEdgePixelLength * 2f);
-            float edgeMapped = (edgeAverage - min) / range;
-            boolean flipColor = edgeMapped > .5f;
-
-            for (int i = 0; i < mPixels.length; i++) {
-                int p = mPixels[i] & 0xFF;
-                int p2 = Math.round((p - min) * 0xFF / range);
-                mPixels[i] = flipColor ? (byte) (255 - p2) : (byte) (p2);
-            }
-            buffer.rewind();
-            mAlphaBitmap.copyPixelsFromBuffer(buffer);
         }
+        return x1 < x0 ? null : new int[] {x0, y0, x1, y1};
+    }
+
+    private static final float GLYPH_BOX = 0.50f;
+
+    private static int median(int[] hist, int total) {
+        int acc = 0;
+        for (int i = 0; i < 256; i++) {
+            acc += hist[i];
+            if (acc * 2 >= total) return i;
+        }
+        return 0;
     }
 
     @Override

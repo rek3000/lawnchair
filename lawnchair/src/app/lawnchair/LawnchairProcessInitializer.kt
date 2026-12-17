@@ -16,9 +16,10 @@ class LawnchairProcessInitializer(context: Context) : QuickstepProcessInitialize
         LawnchairBugReporter.INSTANCE.get(context)
         ThemedIconDrawable.COLORS_LOADER = Function {
             if (Utilities.isDarkTheme(it)) {
+                // Nothing Lucent: frosted grey tile (about 55% opaque) with a near-white glyph
                 intArrayOf(
-                    ColorTokens.Accent2_800.resolveColor(it),
-                    ColorTokens.Accent1_200.resolveColor(it),
+                    0x8C3A3A3E.toInt(),
+                    0xFFF0F0F0.toInt(),
                 )
             } else {
                 intArrayOf(

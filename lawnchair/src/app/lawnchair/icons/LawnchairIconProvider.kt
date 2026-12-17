@@ -17,6 +17,8 @@ import android.content.pm.ActivityInfo
 import android.content.pm.LauncherActivityInfo
 import android.content.res.Resources
 import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.os.Handler
@@ -35,11 +37,18 @@ import com.android.launcher3.BuildConfig
 import com.android.launcher3.R
 import com.android.launcher3.Utilities
 import com.android.launcher3.icons.IconProvider
+import com.android.launcher3.icons.LucentTile
+import com.android.launcher3.icons.MonochromeIconFactory
 import com.android.launcher3.icons.ThemedIconDrawable
 import com.android.launcher3.util.ComponentKey
 import com.android.launcher3.util.SafeCloseable
 import java.util.function.Supplier
 import org.xmlpull.v1.XmlPullParser
+
+private const val LUCENT_MONO_SIZE = 192
+
+// bump to invalidate cached icons after changing the Lucent rendering
+private const val LUCENT_VERSION = 3
 
 class LawnchairIconProvider @JvmOverloads constructor(
     private val context: Context,
@@ -161,7 +170,7 @@ class LawnchairIconProvider @JvmOverloads constructor(
         }
         val icon = resolvedEntry?.let { iconPackProvider.getDrawable(it, iconDpi, user) }
         val td = themeData
-        if (icon != null) return if (td != null) td.wrapDrawable(icon, iconType) else icon
+        if (icon != null) return if (td != null) td.wrapDrawable(icon, iconType) else lucent(icon, componentName)
 
         // use default icon from system
         var defaultIcon =
@@ -199,7 +208,40 @@ class LawnchairIconProvider @JvmOverloads constructor(
                 }
             }
         }
-        return defaultIcon
+        return lucent(defaultIcon, componentName)
+    }
+
+    /**
+     * Nothing Lucent: when themed icons are on, every app without a themed glyph gets one.
+     * Uses the app's own monochrome layer if it ships one, otherwise generates a glyph from
+     * the icon itself (MonochromeIconFactory), then puts it on the themed tile.
+     */
+    private fun lucent(icon: Drawable, componentName: ComponentName): Drawable {
+        if (!context.isThemedIconsEnabled() || !Utilities.ATLEAST_T) return icon
+        // legacy (non-adaptive) icons: place them in the visible area of an adaptive canvas
+        val adaptive = icon as? AdaptiveIconDrawable ?: run {
+            val extra = AdaptiveIconDrawable.getExtraInsetFraction()
+            AdaptiveIconDrawable(
+                ColorDrawable(android.graphics.Color.TRANSPARENT),
+                android.graphics.drawable.InsetDrawable(icon, extra / (1 + 2 * extra)),
+            )
+        }
+        // already themed by the themed icon source (Lawnicons): keep its line-art glyph.
+        // ThemeData only wraps adaptive/bitmap icons, so hand it the adaptive version.
+        val td = getThemeData(componentName)
+        if (td != null) {
+            return if (icon is AdaptiveIconDrawable || icon is android.graphics.drawable.BitmapDrawable) {
+                icon
+            } else {
+                td.wrapDrawable(adaptive, ICON_TYPE_DEFAULT)
+            }
+        }
+        val colors = ThemedIconDrawable.getThemedColors(context)
+        val filter = PorterDuffColorFilter(colors[1], PorterDuff.Mode.SRC_IN)
+        val mono = adaptive.monochrome?.mutate()
+            ?: MonochromeIconFactory(LUCENT_MONO_SIZE).generateForeground(adaptive)
+        mono.colorFilter = filter
+        return LucentTile.LucentAdaptiveIcon(colors[0], mono)
     }
 
     override fun isThemeEnabled(): Boolean {
@@ -231,7 +273,7 @@ class LawnchairIconProvider @JvmOverloads constructor(
     }
 
     override fun getSystemIconState(): String {
-        return super.getSystemIconState() + ",pack:${iconPackPref.get()}/${themedIconPackPref.get()},ver:$iconPackVersion"
+        return super.getSystemIconState() + ",pack:${iconPackPref.get()}/${themedIconPackPref.get()},ver:$iconPackVersion,lucent:$LUCENT_VERSION"
     }
 
     override fun registerIconChangeListener(
